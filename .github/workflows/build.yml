@@ -20,7 +20,7 @@ jobs:
 
       - name: Build Debug APK
         run: |
-          mkdir -p app/src/main/java/com/example/geomannermode
+          mkdir -p app/src/main/java/com/example/geomannermode/map
           printf "android.useAndroidX=true\nandroid.enableJetifier=true\n" > gradle.properties
 
           cat << 'EOF' > settings.gradle.kts
@@ -29,7 +29,7 @@ jobs:
             repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
             repositories { google(); mavenCentral() }
           }
-          rootProject.name = "GeoMannerMode"
+          rootProject.name = "GeoMannerModeMap"
           include(":app")
           EOF
 
@@ -46,14 +46,14 @@ jobs:
             id("org.jetbrains.kotlin.android")
           }
           android {
-            namespace = "com.example.geomannermode"
+            namespace = "com.example.geomannermode.map"
             compileSdk = 34
             defaultConfig {
-              applicationId = "com.example.geomannermode"
+              applicationId = "com.example.geomannermode.map"
               minSdk = 26
               targetSdk = 34
-              versionCode = 5
-              versionName = "5.0"
+              versionCode = 1
+              versionName = "1.0"
             }
             compileOptions {
               sourceCompatibility = JavaVersion.VERSION_17
@@ -69,60 +69,73 @@ jobs:
           EOF
 
           cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.INTERNET" />
             <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
             <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
             <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
             <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
-            <application android:label="GeoMannerMode" android:theme="@style/Theme.AppCompat.Light.DarkActionBar">
-              <activity android:name=".MainActivity" android:exported="true">
+            <application
+              android:allowBackup="true"
+              android:label="GeoMannerMap"
+              android:theme="@style/Theme.AppCompat.Light.DarkActionBar">
+              <activity
+                android:name=".MainActivity"
+                android:exported="true">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN" />
                   <category android:name="android.intent.category.LAUNCHER" />
                 </intent-filter>
               </activity>
-              <receiver android:name=".GeofenceReceiver" android:enabled="true" android:exported="true">
-                <intent-filter>
-                  <action android:name="com.example.geomannermode.ACTION_GEOFENCE" />
-                </intent-filter>
-              </receiver>
+              <receiver
+                android:name=".GeofenceReceiver"
+                android:enabled="true"
+                android:exported="false" />
             </application>
           </manifest>
           EOF
 
-          cat << 'EOF' > app/src/main/java/com/example/geomannermode/GeofenceReceiver.kt
-          package com.example.geomannermode
-          import android.content.*
+          cat << 'EOF' > app/src/main/java/com/example/geomannermode/map/GeofenceReceiver.kt
+          package com.example.geomannermode.map
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
           import android.media.AudioManager
           import android.widget.Toast
-          import com.google.android.gms.location.*
+          import com.google.android.gms.location.Geofence
+          import com.google.android.gms.location.GeofencingEvent
           import java.text.SimpleDateFormat
-          import java.util.*
+          import java.util.Date
+          import java.util.Locale
 
           class GeofenceReceiver : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
               val ev = GeofencingEvent.fromIntent(intent) ?: return
-              val prefs = context.getSharedPreferences("geo_prefs", Context.MODE_PRIVATE)
+              val prefs = context.getSharedPreferences("geo_map_prefs", Context.MODE_PRIVATE)
               val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+
               if (ev.hasError()) {
                 prefs.edit().putString("last_log", "[$time] エラーコード: ${ev.errorCode}").apply()
                 return
               }
+
               if (ev.geofenceTransition != Geofence.GEOFENCE_TRANSITION_ENTER &&
                   ev.geofenceTransition != Geofence.GEOFENCE_TRANSITION_DWELL) return
+
               val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
               ev.triggeringGeofences?.forEach { g ->
                 try {
                   when {
                     g.requestId.startsWith("ON_") -> {
                       am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
-                      prefs.edit().putString("last_log", "[$time] マナーON実行 (${g.requestId})").apply()
+                      prefs.edit().putString("last_log", "[$time] マナーON実行").apply()
                       Toast.makeText(context, "マナーONにしました", Toast.LENGTH_LONG).show()
                     }
                     g.requestId.startsWith("OFF_") -> {
                       am.ringerMode = AudioManager.RINGER_MODE_NORMAL
-                      prefs.edit().putString("last_log", "[$time] マナー解除実行 (${g.requestId})").apply()
+                      prefs.edit().putString("last_log", "[$time] マナー解除実行").apply()
                       Toast.makeText(context, "マナーを解除しました", Toast.LENGTH_LONG).show()
                     }
                   }
@@ -134,25 +147,43 @@ jobs:
           }
           EOF
 
-          cat << 'EOF' > app/src/main/java/com/example/geomannermode/MainActivity.kt
-          package com.example.geomannermode
+          cat << 'EOF' > app/src/main/java/com/example/geomannermode/map/MainActivity.kt
+          package com.example.geomannermode.map
+
           import android.Manifest
           import android.annotation.SuppressLint
-          import android.app.*
-          import android.content.*
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.Context
+          import android.content.Intent
           import android.content.pm.PackageManager
           import android.graphics.Color
           import android.location.Location
           import android.media.AudioManager
           import android.os.Bundle
           import android.provider.Settings
-          import android.webkit.*
-          import android.widget.*
+          import android.webkit.JavascriptInterface
+          import android.webkit.WebChromeClient
+          import android.webkit.WebView
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.RadioButton
+          import android.widget.RadioGroup
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
           import androidx.appcompat.app.AlertDialog
           import androidx.appcompat.app.AppCompatActivity
           import androidx.core.app.ActivityCompat
-          import com.google.android.gms.location.*
-          import org.json.*
+          import com.google.android.gms.location.FusedLocationProviderClient
+          import com.google.android.gms.location.Geofence
+          import com.google.android.gms.location.GeofencingClient
+          import com.google.android.gms.location.GeofencingRequest
+          import com.google.android.gms.location.LocationServices
+          import org.json.JSONArray
+          import org.json.JSONObject
 
           class MainActivity : AppCompatActivity() {
             private lateinit var geoClient: GeofencingClient
@@ -160,7 +191,7 @@ jobs:
             private lateinit var statusTv: TextView
             private lateinit var logTv: TextView
             private lateinit var listLayout: LinearLayout
-            private val prefs by lazy { getSharedPreferences("geo_prefs", Context.MODE_PRIVATE) }
+            private val prefs by lazy { getSharedPreferences("geo_map_prefs", Context.MODE_PRIVATE) }
             private val areas = mutableListOf<Area>()
             private var lastLoc: Location? = null
 
@@ -172,17 +203,45 @@ jobs:
               locClient = LocationServices.getFusedLocationProviderClient(this)
               loadAreas()
 
-              val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(36, 36, 36, 36) }
-              statusTv = TextView(this).apply { text = "ステータス: 待機中"; setPadding(20, 20, 20, 20); setBackgroundColor(Color.parseColor("#EEF2FF")) }
-              logTv = TextView(this).apply { text = "最新ログ: なし"; textSize = 12f; setPadding(12, 10, 12, 10); setTextColor(Color.DKGRAY) }
+              val root = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(36, 36, 36, 36)
+              }
+              statusTv = TextView(this).apply {
+                text = "ステータス: 待機中"
+                setPadding(20, 20, 20, 20)
+                setBackgroundColor(Color.parseColor("#EEF2FF"))
+              }
+              logTv = TextView(this).apply {
+                text = "最新ログ: なし"
+                textSize = 12f
+                setPadding(12, 10, 12, 10)
+                setTextColor(Color.DKGRAY)
+              }
 
               val permRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-              permRow.addView(Button(this).apply { text = "1. 音権限"; layoutParams = LinearLayout.LayoutParams(0, -2, 1f); setOnClickListener { reqDnd() } })
-              permRow.addView(Button(this).apply { text = "2. 位置権限"; layoutParams = LinearLayout.LayoutParams(0, -2, 1f); setOnClickListener { reqLoc() } })
+              permRow.addView(Button(this).apply {
+                text = "1. 音権限"
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                setOnClickListener { reqDnd() }
+              })
+              permRow.addView(Button(this).apply {
+                text = "2. 位置権限"
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                setOnClickListener { reqLoc() }
+              })
 
               val testRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-              testRow.addView(Button(this).apply { text = "テスト: ON"; layoutParams = LinearLayout.LayoutParams(0, -2, 1f); setOnClickListener { testMode(true) } })
-              testRow.addView(Button(this).apply { text = "テスト: 解除"; layoutParams = LinearLayout.LayoutParams(0, -2, 1f); setOnClickListener { testMode(false) } })
+              testRow.addView(Button(this).apply {
+                text = "テスト: ON"
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                setOnClickListener { testMode(true) }
+              })
+              testRow.addView(Button(this).apply {
+                text = "テスト: 解除"
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                setOnClickListener { testMode(false) }
+              })
 
               listLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
@@ -196,11 +255,24 @@ jobs:
                 setTextColor(Color.WHITE)
                 setOnClickListener { showMapAddDialog() }
               })
-              root.addView(Button(this).apply { text = "▶ 監視開始"; setOnClickListener { startWatch() } })
-              root.addView(Button(this).apply { text = "■ 監視停止"; setOnClickListener { stopWatch() } })
-              root.addView(Button(this).apply { text = "↻ 現在地との距離を更新"; setOnClickListener { refreshLocation() } })
-              root.addView(TextView(this).apply { text = "登録エリア一覧"; setPadding(0, 20, 0, 8) })
+              root.addView(Button(this).apply {
+                text = "▶ 監視開始"
+                setOnClickListener { startWatch() }
+              })
+              root.addView(Button(this).apply {
+                text = "■ 監視停止"
+                setOnClickListener { stopWatch() }
+              })
+              root.addView(Button(this).apply {
+                text = "↻ 現在地との距離を更新"
+                setOnClickListener { refreshLocation() }
+              })
+              root.addView(TextView(this).apply {
+                text = "登録エリア一覧"
+                setPadding(0, 20, 0, 8)
+              })
               root.addView(listLayout)
+
               setContentView(ScrollView(this).apply { addView(root) })
               renderAreas()
             }
@@ -235,7 +307,11 @@ jobs:
               else toast("許可済みです")
             }
 
-            private fun reqLoc() = ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 100)
+            private fun reqLoc() = ActivityCompat.requestPermissions(
+              this,
+              arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+              100
+            )
 
             @SuppressLint("SetJavaScriptEnabled", "MissingPermission")
             private fun showMapAddDialog() {
@@ -243,12 +319,18 @@ jobs:
               var selLng = lastLoc?.longitude ?: 140.8919
               var selRad = 150
 
-              val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 16, 24, 8) }
+              val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(24, 16, 24, 8)
+              }
               val nameEt = EditText(this).apply { hint = "エリア名（例: 会社・自宅）" }
-              val coordTv = TextView(this).apply { text = "地図をタップして場所を選択\n(${"%.5f".format(selLat)}, ${"%.5f".format(selLng)})"; textSize = 12f }
+              val coordTv = TextView(this).apply {
+                text = "地図をタップして場所を選択\n(${"%.5f".format(selLat)}, ${"%.5f".format(selLng)})"
+                textSize = 12f
+              }
 
               val web = WebView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(-1, 650)
+                layoutParams = LinearLayout.LayoutParams(-1, 600)
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 webChromeClient = WebChromeClient()
@@ -307,7 +389,8 @@ jobs:
 
               val rg = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
               val rbOn = RadioButton(this).apply { text = "マナーON"; isChecked = true; id = 1 }
-              rg.addView(rbOn); rg.addView(RadioButton(this).apply { text = "解除(通常)"; id = 2 })
+              rg.addView(rbOn)
+              rg.addView(RadioButton(this).apply { text = "解除(通常)"; id = 2 })
 
               box.addView(nameEt)
               box.addView(coordTv)
@@ -316,18 +399,26 @@ jobs:
               box.addView(seek)
               box.addView(rg)
 
-              AlertDialog.Builder(this).setTitle("地図でエリアを選択").setView(box)
+              AlertDialog.Builder(this)
+                .setTitle("地図でエリアを選択")
+                .setView(box)
                 .setPositiveButton("保存") { _, _ ->
                   val n = nameEt.text.toString().trim().ifEmpty { "エリア${areas.size + 1}" }
                   val isOn = rg.checkedRadioButtonId == 1
                   areas.add(Area((if (isOn) "ON_" else "OFF_") + System.currentTimeMillis(), n, selLat, selLng, selRad.toFloat(), isOn))
-                  saveAreas(); renderAreas()
-                }.setNegativeButton("閉じる", null).show()
+                  saveAreas()
+                  renderAreas()
+                }
+                .setNegativeButton("閉じる", null)
+                .show()
             }
 
             private fun renderAreas() {
               listLayout.removeAllViews()
-              if (areas.isEmpty()) { listLayout.addView(TextView(this).apply { text = "登録なし"; setPadding(10, 16, 10, 16) }); return }
+              if (areas.isEmpty()) {
+                listLayout.addView(TextView(this).apply { text = "登録なし"; setPadding(10, 16, 10, 16) })
+                return
+              }
               areas.forEach { a ->
                 val distStr = lastLoc?.let {
                   val res = FloatArray(1)
@@ -335,21 +426,25 @@ jobs:
                   "現在地から ${res[0].toInt()}m"
                 } ?: "距離: 未取得"
                 val row = LinearLayout(this).apply {
-                  orientation = LinearLayout.HORIZONTAL; setPadding(20, 16, 20, 16)
+                  orientation = LinearLayout.HORIZONTAL
+                  setPadding(20, 16, 20, 16)
                   setBackgroundColor(Color.parseColor(if (a.isOn) "#E0E7FF" else "#D1FAE5"))
                   layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 12) }
                 }
                 row.addView(TextView(this).apply {
-                  text = "${a.name} [${if (a.isOn) "マナーON" else "解除"}]\n半径${a.radius.toInt()}m / $distStr\n(${"%.4f".format(a.lat)}, ${"%.4f".format(a.lng)})"
+                  text = "${a.name} [${if (a.isOn) "マナーON" else "解除"}]\n半径${a.radius.toInt()}m / $distStr"
                   layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
                 })
-                row.addView(Button(this).apply { text = "削除"; setOnClickListener { areas.remove(a); saveAreas(); renderAreas() } })
+                row.addView(Button(this).apply {
+                  text = "削除"
+                  setOnClickListener { areas.remove(a); saveAreas(); renderAreas() }
+                })
                 listLayout.addView(row)
               }
             }
 
             private fun pi(): PendingIntent {
-              val intent = Intent(this, GeofenceReceiver::class.java).setAction("com.example.geomannermode.ACTION_GEOFENCE")
+              val intent = Intent(this, GeofenceReceiver::class.java)
               return PendingIntent.getBroadcast(this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
             }
 
@@ -381,7 +476,9 @@ jobs:
 
             private fun saveAreas() {
               val arr = JSONArray()
-              areas.forEach { arr.put(JSONObject().put("id", it.id).put("name", it.name).put("lat", it.lat).put("lng", it.lng).put("radius", it.radius.toDouble()).put("isOn", it.isOn)) }
+              areas.forEach {
+                arr.put(JSONObject().put("id", it.id).put("name", it.name).put("lat", it.lat).put("lng", it.lng).put("radius", it.radius.toDouble()).put("isOn", it.isOn))
+              }
               prefs.edit().putString("list", arr.toString()).apply()
             }
 
@@ -403,5 +500,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: GeoMannerMode-APK
+          name: GeoMannerMap-APK
           path: app/build/outputs/apk/debug/app-debug.apk
