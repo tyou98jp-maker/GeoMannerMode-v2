@@ -52,8 +52,8 @@ jobs:
               applicationId = "com.example.geomannermode"
               minSdk = 26
               targetSdk = 34
-              versionCode = 3
-              versionName = "3.0"
+              versionCode = 5
+              versionName = "5.0"
             }
             compileOptions {
               sourceCompatibility = JavaVersion.VERSION_17
@@ -70,6 +70,7 @@ jobs:
 
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET" />
             <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
             <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
             <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
@@ -81,7 +82,11 @@ jobs:
                   <category android:name="android.intent.category.LAUNCHER" />
                 </intent-filter>
               </activity>
-              <receiver android:name=".GeofenceReceiver" android:exported="true" />
+              <receiver android:name=".GeofenceReceiver" android:enabled="true" android:exported="true">
+                <intent-filter>
+                  <action android:name="com.example.geomannermode.ACTION_GEOFENCE" />
+                </intent-filter>
+              </receiver>
             </application>
           </manifest>
           EOF
@@ -92,22 +97,37 @@ jobs:
           import android.media.AudioManager
           import android.widget.Toast
           import com.google.android.gms.location.*
+          import java.text.SimpleDateFormat
+          import java.util.*
 
           class GeofenceReceiver : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
               val ev = GeofencingEvent.fromIntent(intent) ?: return
-              if (ev.hasError() || ev.geofenceTransition != Geofence.GEOFENCE_TRANSITION_ENTER) return
+              val prefs = context.getSharedPreferences("geo_prefs", Context.MODE_PRIVATE)
+              val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+              if (ev.hasError()) {
+                prefs.edit().putString("last_log", "[$time] エラーコード: ${ev.errorCode}").apply()
+                return
+              }
+              if (ev.geofenceTransition != Geofence.GEOFENCE_TRANSITION_ENTER &&
+                  ev.geofenceTransition != Geofence.GEOFENCE_TRANSITION_DWELL) return
               val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
               ev.triggeringGeofences?.forEach { g ->
-                when {
-                  g.requestId.startsWith("ON_") -> {
-                    am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
-                    Toast.makeText(context, "マナーONにしました", Toast.LENGTH_SHORT).show()
+                try {
+                  when {
+                    g.requestId.startsWith("ON_") -> {
+                      am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
+                      prefs.edit().putString("last_log", "[$time] マナーON実行 (${g.requestId})").apply()
+                      Toast.makeText(context, "マナーONにしました", Toast.LENGTH_LONG).show()
+                    }
+                    g.requestId.startsWith("OFF_") -> {
+                      am.ringerMode = AudioManager.RINGER_MODE_NORMAL
+                      prefs.edit().putString("last_log", "[$time] マナー解除実行 (${g.requestId})").apply()
+                      Toast.makeText(context, "マナーを解除しました", Toast.LENGTH_LONG).show()
+                    }
                   }
-                  g.requestId.startsWith("OFF_") -> {
-                    am.ringerMode = AudioManager.RINGER_MODE_NORMAL
-                    Toast.makeText(context, "マナーを解除しました", Toast.LENGTH_SHORT).show()
-                  }
+                } catch (e: Exception) {
+                  prefs.edit().putString("last_log", "[$time] 切替失敗: ${e.message}").apply()
                 }
               }
             }
@@ -122,9 +142,11 @@ jobs:
           import android.content.*
           import android.content.pm.PackageManager
           import android.graphics.Color
+          import android.location.Location
+          import android.media.AudioManager
           import android.os.Bundle
           import android.provider.Settings
-          import android.text.InputType
+          import android.webkit.*
           import android.widget.*
           import androidx.appcompat.app.AlertDialog
           import androidx.appcompat.app.AppCompatActivity
@@ -136,9 +158,11 @@ jobs:
             private lateinit var geoClient: GeofencingClient
             private lateinit var locClient: FusedLocationProviderClient
             private lateinit var statusTv: TextView
+            private lateinit var logTv: TextView
             private lateinit var listLayout: LinearLayout
             private val prefs by lazy { getSharedPreferences("geo_prefs", Context.MODE_PRIVATE) }
             private val areas = mutableListOf<Area>()
+            private var lastLoc: Location? = null
 
             data class Area(val id: String, val name: String, val lat: Double, val lng: Double, val radius: Float, val isOn: Boolean)
 
@@ -148,22 +172,61 @@ jobs:
               locClient = LocationServices.getFusedLocationProviderClient(this)
               loadAreas()
 
-              val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 40, 40, 40) }
+              val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(36, 36, 36, 36) }
               statusTv = TextView(this).apply { text = "ステータス: 待機中"; setPadding(20, 20, 20, 20); setBackgroundColor(Color.parseColor("#EEF2FF")) }
+              logTv = TextView(this).apply { text = "最新ログ: なし"; textSize = 12f; setPadding(12, 10, 12, 10); setTextColor(Color.DKGRAY) }
+
               val permRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
               permRow.addView(Button(this).apply { text = "1. 音権限"; layoutParams = LinearLayout.LayoutParams(0, -2, 1f); setOnClickListener { reqDnd() } })
               permRow.addView(Button(this).apply { text = "2. 位置権限"; layoutParams = LinearLayout.LayoutParams(0, -2, 1f); setOnClickListener { reqLoc() } })
+
+              val testRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+              testRow.addView(Button(this).apply { text = "テスト: ON"; layoutParams = LinearLayout.LayoutParams(0, -2, 1f); setOnClickListener { testMode(true) } })
+              testRow.addView(Button(this).apply { text = "テスト: 解除"; layoutParams = LinearLayout.LayoutParams(0, -2, 1f); setOnClickListener { testMode(false) } })
+
               listLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
               root.addView(statusTv)
+              root.addView(logTv)
               root.addView(permRow)
-              root.addView(Button(this).apply { text = "＋ エリアを追加"; setOnClickListener { showAddDialog() } })
+              root.addView(testRow)
+              root.addView(Button(this).apply {
+                text = "＋ 地図からエリアを追加"
+                setBackgroundColor(Color.parseColor("#4F46E5"))
+                setTextColor(Color.WHITE)
+                setOnClickListener { showMapAddDialog() }
+              })
               root.addView(Button(this).apply { text = "▶ 監視開始"; setOnClickListener { startWatch() } })
               root.addView(Button(this).apply { text = "■ 監視停止"; setOnClickListener { stopWatch() } })
-              root.addView(TextView(this).apply { text = "登録エリア一覧"; setPadding(0, 24, 0, 8) })
+              root.addView(Button(this).apply { text = "↻ 現在地との距離を更新"; setOnClickListener { refreshLocation() } })
+              root.addView(TextView(this).apply { text = "登録エリア一覧"; setPadding(0, 20, 0, 8) })
               root.addView(listLayout)
               setContentView(ScrollView(this).apply { addView(root) })
               renderAreas()
+            }
+
+            override fun onResume() {
+              super.onResume()
+              logTv.text = "最新ログ: " + (prefs.getString("last_log", "まだ検知イベントはありません") ?: "")
+              refreshLocation()
+            }
+
+            private fun testMode(isOn: Boolean) {
+              try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                am.ringerMode = if (isOn) AudioManager.RINGER_MODE_VIBRATE else AudioManager.RINGER_MODE_NORMAL
+                toast(if (isOn) "マナーONにしました" else "マナーを解除しました")
+              } catch (e: Exception) {
+                toast("失敗: ${e.message}")
+              }
+            }
+
+            @SuppressLint("MissingPermission")
+            private fun refreshLocation() {
+              if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
+              locClient.lastLocation.addOnSuccessListener { l ->
+                if (l != null) { lastLoc = l; renderAreas() }
+              }
             }
 
             private fun reqDnd() {
@@ -174,39 +237,90 @@ jobs:
 
             private fun reqLoc() = ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 100)
 
-            @SuppressLint("MissingPermission")
-            private fun showAddDialog() {
-              val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 20, 40, 10) }
-              val nameEt = EditText(this).apply { hint = "エリア名（例: 会社）" }
-              val latEt = EditText(this).apply { hint = "緯度"; inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED }
-              val lngEt = EditText(this).apply { hint = "経度"; inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED }
-              val radEt = EditText(this).apply { hint = "半径m"; setText("100"); inputType = InputType.TYPE_CLASS_NUMBER }
+            @SuppressLint("SetJavaScriptEnabled", "MissingPermission")
+            private fun showMapAddDialog() {
+              var selLat = lastLoc?.latitude ?: 38.1715
+              var selLng = lastLoc?.longitude ?: 140.8919
+              var selRad = 150
+
+              val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 16, 24, 8) }
+              val nameEt = EditText(this).apply { hint = "エリア名（例: 会社・自宅）" }
+              val coordTv = TextView(this).apply { text = "地図をタップして場所を選択\n(${"%.5f".format(selLat)}, ${"%.5f".format(selLng)})"; textSize = 12f }
+
+              val web = WebView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(-1, 650)
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                webChromeClient = WebChromeClient()
+                addJavascriptInterface(object {
+                  @JavascriptInterface
+                  fun onPick(lat: Double, lng: Double) {
+                    selLat = lat
+                    selLng = lng
+                    runOnUiThread { coordTv.text = "選択中: (${"%.5f".format(lat)}, ${"%.5f".format(lng)})" }
+                  }
+                }, "Android")
+              }
+
+              val html = """
+                <!DOCTYPE html>
+                <html>
+                <head>
+                  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+                  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+                  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+                  <style>html,body,#map{margin:0;padding:0;width:100%;height:100%;}</style>
+                </head>
+                <body>
+                  <div id="map"></div>
+                  <script>
+                    var map = L.map('map').setView([$selLat, $selLng], 15);
+                    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19}).addTo(map);
+                    var marker = L.marker([$selLat, $selLng]).addTo(map);
+                    var circle = L.circle([$selLat, $selLng], {radius: $selRad, color: '#4F46E5', fillColor: '#4F46E5', fillOpacity: 0.2}).addTo(map);
+                    map.on('click', function(e) {
+                      marker.setLatLng(e.latlng);
+                      circle.setLatLng(e.latlng);
+                      Android.onPick(e.latlng.lat, e.latlng.lng);
+                    });
+                    function setRadius(r) { circle.setRadius(r); }
+                  </script>
+                </body>
+                </html>
+              """.trimIndent()
+              web.loadDataWithBaseURL("https://unpkg.com", html, "text/html", "UTF-8", null)
+
+              val radTv = TextView(this).apply { text = "半径: ${selRad}m" }
+              val seek = SeekBar(this).apply {
+                max = 450
+                progress = selRad - 50
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                  override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    selRad = p + 50
+                    radTv.text = "半径: ${selRad}m"
+                    web.evaluateJavascript("setRadius($selRad)", null)
+                  }
+                  override fun onStartTrackingTouch(s: SeekBar?) {}
+                  override fun onStopTrackingTouch(s: SeekBar?) {}
+                })
+              }
+
               val rg = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
               val rbOn = RadioButton(this).apply { text = "マナーON"; isChecked = true; id = 1 }
               rg.addView(rbOn); rg.addView(RadioButton(this).apply { text = "解除(通常)"; id = 2 })
 
               box.addView(nameEt)
-              box.addView(Button(this).apply {
-                text = "現在地を入力"
-                setOnClickListener {
-                  if (ActivityCompat.checkSelfPermission(this@MainActivity, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return@setOnClickListener toast("先に位置権限を許可してください")
-                  locClient.lastLocation.addOnSuccessListener { l ->
-                    if (l != null) { latEt.setText("%.6f".format(l.latitude)); lngEt.setText("%.6f".format(l.longitude)) }
-                    else toast("現在地を取得できませんでした")
-                  }
-                }
-              })
-              box.addView(latEt); box.addView(lngEt); box.addView(radEt); box.addView(rg)
+              box.addView(coordTv)
+              box.addView(web)
+              box.addView(radTv)
+              box.addView(seek)
+              box.addView(rg)
 
-              AlertDialog.Builder(this).setTitle("エリア追加").setView(box)
+              AlertDialog.Builder(this).setTitle("地図でエリアを選択").setView(box)
                 .setPositiveButton("保存") { _, _ ->
-                  val n = nameEt.text.toString().trim()
-                  val la = latEt.text.toString().toDoubleOrNull()
-                  val ln = lngEt.text.toString().toDoubleOrNull()
-                  val r = radEt.text.toString().toFloatOrNull() ?: 100f
-                  if (n.isEmpty() || la == null || ln == null || r < 10f) return@setPositiveButton toast("入力を確認してください")
+                  val n = nameEt.text.toString().trim().ifEmpty { "エリア${areas.size + 1}" }
                   val isOn = rg.checkedRadioButtonId == 1
-                  areas.add(Area((if (isOn) "ON_" else "OFF_") + System.currentTimeMillis(), n, la, ln, r, isOn))
+                  areas.add(Area((if (isOn) "ON_" else "OFF_") + System.currentTimeMillis(), n, selLat, selLng, selRad.toFloat(), isOn))
                   saveAreas(); renderAreas()
                 }.setNegativeButton("閉じる", null).show()
             }
@@ -215,13 +329,18 @@ jobs:
               listLayout.removeAllViews()
               if (areas.isEmpty()) { listLayout.addView(TextView(this).apply { text = "登録なし"; setPadding(10, 16, 10, 16) }); return }
               areas.forEach { a ->
+                val distStr = lastLoc?.let {
+                  val res = FloatArray(1)
+                  Location.distanceBetween(it.latitude, it.longitude, a.lat, a.lng, res)
+                  "現在地から ${res[0].toInt()}m"
+                } ?: "距離: 未取得"
                 val row = LinearLayout(this).apply {
                   orientation = LinearLayout.HORIZONTAL; setPadding(20, 16, 20, 16)
                   setBackgroundColor(Color.parseColor(if (a.isOn) "#E0E7FF" else "#D1FAE5"))
                   layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 12) }
                 }
                 row.addView(TextView(this).apply {
-                  text = "${a.name} [${if (a.isOn) "マナーON" else "解除"}]\n半径${a.radius.toInt()}m (${"%.4f".format(a.lat)}, ${"%.4f".format(a.lng)})"
+                  text = "${a.name} [${if (a.isOn) "マナーON" else "解除"}]\n半径${a.radius.toInt()}m / $distStr\n(${"%.4f".format(a.lat)}, ${"%.4f".format(a.lng)})"
                   layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
                 })
                 row.addView(Button(this).apply { text = "削除"; setOnClickListener { areas.remove(a); saveAreas(); renderAreas() } })
@@ -229,15 +348,29 @@ jobs:
               }
             }
 
-            private fun pi() = PendingIntent.getBroadcast(this, 0, Intent(this, GeofenceReceiver::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+            private fun pi(): PendingIntent {
+              val intent = Intent(this, GeofenceReceiver::class.java).setAction("com.example.geomannermode.ACTION_GEOFENCE")
+              return PendingIntent.getBroadcast(this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+            }
 
             @SuppressLint("MissingPermission")
             private fun startWatch() {
               if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return toast("位置権限を許可してください")
               if (areas.isEmpty()) return toast("エリアを登録してください")
               geoClient.removeGeofences(pi()).addOnCompleteListener {
-                val list = areas.map { Geofence.Builder().setRequestId(it.id).setCircularRegion(it.lat, it.lng, it.radius).setExpirationDuration(Geofence.NEVER_EXPIRE).setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER).build() }
-                val req = GeofencingRequest.Builder().setInitialTrigger(GeofencingRequest.INITIAL_TRIGGER_ENTER).addGeofences(list).build()
+                val list = areas.map {
+                  Geofence.Builder()
+                    .setRequestId(it.id)
+                    .setCircularRegion(it.lat, it.lng, it.radius)
+                    .setExpirationDuration(Geofence.NEVER_EXPIRE)
+                    .setLoiteringDelay(5000)
+                    .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_DWELL)
+                    .build()
+                }
+                val req = GeofencingRequest.Builder()
+                  .setInitialTrigger(GeofencingRequest.INITIAL_TRIGGER_ENTER or GeofencingRequest.INITIAL_TRIGGER_DWELL)
+                  .addGeofences(list)
+                  .build()
                 geoClient.addGeofences(req, pi())
                   .addOnSuccessListener { statusTv.text = "ステータス: 監視中 (${areas.size}件)" }
                   .addOnFailureListener { statusTv.text = "失敗: ${it.message}\n設定で位置情報を「常に許可」にしてください" }
