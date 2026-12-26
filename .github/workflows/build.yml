@@ -52,8 +52,8 @@ jobs:
               applicationId = "com.example.geomannermode.map"
               minSdk = 26
               targetSdk = 34
-              versionCode = 1
-              versionName = "1.0"
+              versionCode = 3
+              versionName = "3.0"
             }
             compileOptions {
               sourceCompatibility = JavaVersion.VERSION_17
@@ -76,6 +76,9 @@ jobs:
             <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
             <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
             <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
             <application
               android:allowBackup="true"
               android:label="GeoMannerMap"
@@ -88,62 +91,154 @@ jobs:
                   <category android:name="android.intent.category.LAUNCHER" />
                 </intent-filter>
               </activity>
-              <receiver
-                android:name=".GeofenceReceiver"
+              <service
+                android:name=".LocationWatchService"
                 android:enabled="true"
-                android:exported="false" />
+                android:exported="false"
+                android:foregroundServiceType="location" />
             </application>
           </manifest>
           EOF
 
-          cat << 'EOF' > app/src/main/java/com/example/geomannermode/map/GeofenceReceiver.kt
+          cat << 'EOF' > app/src/main/java/com/example/geomannermode/map/LocationWatchService.kt
           package com.example.geomannermode.map
 
-          import android.content.BroadcastReceiver
+          import android.annotation.SuppressLint
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
           import android.content.Context
           import android.content.Intent
+          import android.location.Location
           import android.media.AudioManager
-          import android.widget.Toast
-          import com.google.android.gms.location.Geofence
-          import com.google.android.gms.location.GeofencingEvent
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.Looper
+          import androidx.core.app.NotificationCompat
+          import com.google.android.gms.location.FusedLocationProviderClient
+          import com.google.android.gms.location.LocationCallback
+          import com.google.android.gms.location.LocationRequest
+          import com.google.android.gms.location.LocationResult
+          import com.google.android.gms.location.LocationServices
+          import com.google.android.gms.location.Priority
+          import org.json.JSONArray
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
 
-          class GeofenceReceiver : BroadcastReceiver() {
-            override fun onReceive(context: Context, intent: Intent) {
-              val ev = GeofencingEvent.fromIntent(intent) ?: return
-              val prefs = context.getSharedPreferences("geo_map_prefs", Context.MODE_PRIVATE)
-              val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+          class LocationWatchService : Service() {
+            private lateinit var locClient: FusedLocationProviderClient
+            private lateinit var callback: LocationCallback
+            private val prefs by lazy { getSharedPreferences("geo_map_prefs", Context.MODE_PRIVATE) }
+            private var lastTriggeredId: String? = null
 
-              if (ev.hasError()) {
-                prefs.edit().putString("last_log", "[$time] エラーコード: ${ev.errorCode}").apply()
-                return
-              }
+            override fun onCreate() {
+              super.onCreate()
+              locClient = LocationServices.getFusedLocationProviderClient(this)
+              createChannel()
+              startForeground(1, buildNotification("省電力モードで監視中..."))
 
-              if (ev.geofenceTransition != Geofence.GEOFENCE_TRANSITION_ENTER &&
-                  ev.geofenceTransition != Geofence.GEOFENCE_TRANSITION_DWELL) return
-
-              val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-              ev.triggeringGeofences?.forEach { g ->
-                try {
-                  when {
-                    g.requestId.startsWith("ON_") -> {
-                      am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
-                      prefs.edit().putString("last_log", "[$time] マナーON実行").apply()
-                      Toast.makeText(context, "マナーONにしました", Toast.LENGTH_LONG).show()
-                    }
-                    g.requestId.startsWith("OFF_") -> {
-                      am.ringerMode = AudioManager.RINGER_MODE_NORMAL
-                      prefs.edit().putString("last_log", "[$time] マナー解除実行").apply()
-                      Toast.makeText(context, "マナーを解除しました", Toast.LENGTH_LONG).show()
-                    }
-                  }
-                } catch (e: Exception) {
-                  prefs.edit().putString("last_log", "[$time] 切替失敗: ${e.message}").apply()
+              callback = object : LocationCallback() {
+                override fun onLocationResult(result: LocationResult) {
+                  val loc = result.lastLocation ?: return
+                  checkAreas(loc)
                 }
               }
+              startLocationUpdates()
             }
+
+            @SuppressLint("MissingPermission")
+            private fun startLocationUpdates() {
+              val req = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 60000L)
+                .setMinUpdateIntervalMillis(30000L)
+                .setMinUpdateDistanceMeters(50f)
+                .build()
+              locClient.requestLocationUpdates(req, callback, Looper.getMainLooper())
+            }
+
+            private fun checkAreas(loc: Location) {
+              val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+              val raw = prefs.getString("list", "[]") ?: "[]"
+              val arr = JSONArray(raw)
+              var matchedId: String? = null
+
+              for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val id = o.getString("id")
+                val name = o.getString("name")
+                val lat = o.getDouble("lat")
+                val lng = o.getDouble("lng")
+                val radius = o.getDouble("radius").toFloat()
+                val isOn = o.getBoolean("isOn")
+
+                val res = FloatArray(1)
+                Location.distanceBetween(loc.latitude, loc.longitude, lat, lng, res)
+                val dist = res[0]
+
+                if (dist <= radius) {
+                  matchedId = id
+                  if (lastTriggeredId != id) {
+                    lastTriggeredId = id
+                    applyRinger(isOn, name, time)
+                  }
+                  break
+                }
+              }
+
+              if (matchedId == null) {
+                lastTriggeredId = null
+                updateNotification("エリア外 (最終確認: $time)")
+              }
+            }
+
+            private fun applyRinger(isOn: Boolean, areaName: String, time: String) {
+              try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                am.ringerMode = if (isOn) AudioManager.RINGER_MODE_VIBRATE else AudioManager.RINGER_MODE_NORMAL
+                val modeStr = if (isOn) "マナーON" else "マナー解除"
+                val msg = "[$time] $modeStr 実行 ($areaName)"
+                prefs.edit().putString("last_log", msg).apply()
+                updateNotification(msg)
+              } catch (e: Exception) {
+                prefs.edit().putString("last_log", "[$time] 切替失敗: ${e.message}").apply()
+              }
+            }
+
+            private fun createChannel() {
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel("geo_watch", "GPSエリア監視", NotificationManager.IMPORTANCE_LOW)
+                val nm = getSystemService(NotificationManager::class.java)
+                nm.createNotificationChannel(ch)
+              }
+            }
+
+            private fun buildNotification(text: String): Notification {
+              val pi = PendingIntent.getActivity(
+                this, 0, Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+              )
+              return NotificationCompat.Builder(this, "geo_watch")
+                .setContentTitle("GeoMannerMap 監視中")
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                .setContentIntent(pi)
+                .setOngoing(true)
+                .build()
+            }
+
+            private fun updateNotification(text: String) {
+              val nm = getSystemService(NotificationManager::class.java)
+              nm.notify(1, buildNotification(text))
+            }
+
+            override fun onDestroy() {
+              locClient.removeLocationUpdates(callback)
+              super.onDestroy()
+            }
+
+            override fun onBind(intent: Intent?): IBinder? = null
           }
           EOF
 
@@ -153,13 +248,13 @@ jobs:
           import android.Manifest
           import android.annotation.SuppressLint
           import android.app.NotificationManager
-          import android.app.PendingIntent
           import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.graphics.Color
           import android.location.Location
           import android.media.AudioManager
+          import android.os.Build
           import android.os.Bundle
           import android.provider.Settings
           import android.webkit.JavascriptInterface
@@ -177,16 +272,13 @@ jobs:
           import androidx.appcompat.app.AlertDialog
           import androidx.appcompat.app.AppCompatActivity
           import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
           import com.google.android.gms.location.FusedLocationProviderClient
-          import com.google.android.gms.location.Geofence
-          import com.google.android.gms.location.GeofencingClient
-          import com.google.android.gms.location.GeofencingRequest
           import com.google.android.gms.location.LocationServices
           import org.json.JSONArray
           import org.json.JSONObject
 
           class MainActivity : AppCompatActivity() {
-            private lateinit var geoClient: GeofencingClient
             private lateinit var locClient: FusedLocationProviderClient
             private lateinit var statusTv: TextView
             private lateinit var logTv: TextView
@@ -199,7 +291,6 @@ jobs:
 
             override fun onCreate(savedInstanceState: Bundle?) {
               super.onCreate(savedInstanceState)
-              geoClient = LocationServices.getGeofencingClient(this)
               locClient = LocationServices.getFusedLocationProviderClient(this)
               loadAreas()
 
@@ -208,7 +299,7 @@ jobs:
                 setPadding(36, 36, 36, 36)
               }
               statusTv = TextView(this).apply {
-                text = "ステータス: 待機中"
+                text = "ステータス: 待機中 (省電力ハイブリッド方式)"
                 setPadding(20, 20, 20, 20)
                 setBackgroundColor(Color.parseColor("#EEF2FF"))
               }
@@ -226,9 +317,9 @@ jobs:
                 setOnClickListener { reqDnd() }
               })
               permRow.addView(Button(this).apply {
-                text = "2. 位置権限"
+                text = "2. 位置/通知権限"
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-                setOnClickListener { reqLoc() }
+                setOnClickListener { reqLocAndNotif() }
               })
 
               val testRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -256,7 +347,7 @@ jobs:
                 setOnClickListener { showMapAddDialog() }
               })
               root.addView(Button(this).apply {
-                text = "▶ 監視開始"
+                text = "▶ 監視開始 (省電力モード)"
                 setOnClickListener { startWatch() }
               })
               root.addView(Button(this).apply {
@@ -307,11 +398,16 @@ jobs:
               else toast("許可済みです")
             }
 
-            private fun reqLoc() = ActivityCompat.requestPermissions(
-              this,
-              arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
-              100
-            )
+            private fun reqLocAndNotif() {
+              val perms = mutableListOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+              )
+              if (Build.VERSION.SDK_INT >= 33) {
+                perms.add(Manifest.permission.POST_NOTIFICATIONS)
+              }
+              ActivityCompat.requestPermissions(this, perms.toTypedArray(), 100)
+            }
 
             @SuppressLint("SetJavaScriptEnabled", "MissingPermission")
             private fun showMapAddDialog() {
@@ -443,36 +539,20 @@ jobs:
               }
             }
 
-            private fun pi(): PendingIntent {
-              val intent = Intent(this, GeofenceReceiver::class.java)
-              return PendingIntent.getBroadcast(this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
-            }
-
-            @SuppressLint("MissingPermission")
             private fun startWatch() {
-              if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return toast("位置権限を許可してください")
+              if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return toast("先に「2. 位置/通知権限」を許可してください")
               if (areas.isEmpty()) return toast("エリアを登録してください")
-              geoClient.removeGeofences(pi()).addOnCompleteListener {
-                val list = areas.map {
-                  Geofence.Builder()
-                    .setRequestId(it.id)
-                    .setCircularRegion(it.lat, it.lng, it.radius)
-                    .setExpirationDuration(Geofence.NEVER_EXPIRE)
-                    .setLoiteringDelay(5000)
-                    .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_DWELL)
-                    .build()
-                }
-                val req = GeofencingRequest.Builder()
-                  .setInitialTrigger(GeofencingRequest.INITIAL_TRIGGER_ENTER or GeofencingRequest.INITIAL_TRIGGER_DWELL)
-                  .addGeofences(list)
-                  .build()
-                geoClient.addGeofences(req, pi())
-                  .addOnSuccessListener { statusTv.text = "ステータス: 監視中 (${areas.size}件)" }
-                  .addOnFailureListener { statusTv.text = "失敗: ${it.message}\n設定で位置情報を「常に許可」にしてください" }
-              }
+              val intent = Intent(this, LocationWatchService::class.java)
+              ContextCompat.startForegroundService(this, intent)
+              statusTv.text = "ステータス: 省電力監視中 (${areas.size}件)"
+              toast("省電力監視を開始しました")
             }
 
-            private fun stopWatch() = geoClient.removeGeofences(pi()).addOnSuccessListener { statusTv.text = "ステータス: 停止中" }
+            private fun stopWatch() {
+              stopService(Intent(this, LocationWatchService::class.java))
+              statusTv.text = "ステータス: 停止中"
+              toast("監視を停止しました")
+            }
 
             private fun saveAreas() {
               val arr = JSONArray()
